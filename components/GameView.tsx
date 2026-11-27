@@ -3,6 +3,7 @@ import { AppConfig, GameState, DictionaryEntry } from '../types';
 import { AudioService } from '../services/audioService';
 import { fetchDefinition } from '../services/dictionaryService';
 import { calculateAccuracy, type GameAction } from '../core/game';
+import { formatDurationMs } from '../core/analytics';
 import { alignAttempt } from '../core/diff';
 import { ProgressBar } from './ProgressBar';
 
@@ -13,6 +14,8 @@ interface GameViewProps {
   onSaveDef: (word: string, def: string) => void;
   onFinish: () => void;
   onExit: () => void;
+  isFlagged?: boolean;
+  onToggleFlag?: (word: string) => void;
 }
 
 const maskTargetWord = (text: string, word: string, hide: boolean) => {
@@ -35,6 +38,8 @@ export const GameView: React.FC<GameViewProps> = ({
   onSaveDef,
   onFinish,
   onExit,
+  isFlagged = false,
+  onToggleFlag,
 }) => {
   const { currentWord, bag, streak, feedback, hintUsed, turn } = gameState;
   const [input, setInput] = useState(gameState.answer);
@@ -55,6 +60,9 @@ export const GameView: React.FC<GameViewProps> = ({
   const checkRef = useRef<(timeout: boolean) => void>(() => {});
   const pausedStateRef = useRef(false);
   const prevTurnFeedbackRef = useRef({ turn, feedback });
+  const activeElapsedMsRef = useRef(0);
+  const activeLastTickRef = useRef(Date.now());
+  const wasTimingPausedRef = useRef(false);
 
   const customNote =
     currentWord && Object.hasOwn(gameState.customDefs, currentWord)
@@ -101,6 +109,9 @@ export const GameView: React.FC<GameViewProps> = ({
     setWarning(null);
     setAudioWarning('');
     setEditingNote(false);
+    activeElapsedMsRef.current = 0;
+    activeLastTickRef.current = Date.now();
+    wasTimingPausedRef.current = false;
     inputRef.current?.focus();
   }, [turn]);
 
@@ -141,13 +152,30 @@ export const GameView: React.FC<GameViewProps> = ({
     };
   }, [turn, speak, feedback]);
 
+  const flushActiveResponseTime = useCallback(() => {
+    const now = Date.now();
+    if (!wasTimingPausedRef.current && feedback === 'idle') {
+      activeElapsedMsRef.current += Math.max(0, now - activeLastTickRef.current);
+    }
+    activeLastTickRef.current = now;
+  }, [feedback]);
+
   const handleCheck = (isTimeout = false) => {
     if (feedback !== 'idle' || !currentWord) return;
     if (!isTimeout && !input.trim()) {
       setWarning('Please enter an answer!');
       return;
     }
-    dispatch({ type: 'answer', answer: input, timeout: isTimeout, timestamp: Date.now(), turn });
+    flushActiveResponseTime();
+    const responseTimeMs = Math.round(activeElapsedMsRef.current);
+    dispatch({
+      type: 'answer',
+      answer: input,
+      timeout: isTimeout,
+      timestamp: Date.now(),
+      turn,
+      responseTimeMs,
+    });
   };
 
   useEffect(() => {
@@ -155,8 +183,20 @@ export const GameView: React.FC<GameViewProps> = ({
   });
 
   useEffect(() => {
+    const paused = isLoadingAudio || editingNote || document.hidden;
     pausedStateRef.current = isLoadingAudio || editingNote;
-  }, [isLoadingAudio, editingNote]);
+    flushActiveResponseTime();
+    wasTimingPausedRef.current = paused;
+  }, [isLoadingAudio, editingNote, flushActiveResponseTime]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      flushActiveResponseTime();
+      wasTimingPausedRef.current = isLoadingAudio || editingNote || document.hidden;
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [isLoadingAudio, editingNote, flushActiveResponseTime]);
 
   useEffect(() => {
     if (!config.timerEnabled || feedback !== 'idle' || !currentWord) return;
@@ -359,6 +399,26 @@ export const GameView: React.FC<GameViewProps> = ({
     >
       <ProgressBar total={totalWords} current={completed} status={feedback} />
 
+      {gameState.source &&
+        (gameState.source.type === 'playlist' || gameState.source.type === 'flags') && (
+          <div className="flex justify-center mb-3">
+            <span
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold tracking-wide border ${
+                gameState.source.type === 'flags'
+                  ? 'bg-amber-500/15 border-amber-400/40 text-amber-600 dark:text-amber-300'
+                  : 'bg-indigo-500/15 border-indigo-400/40 text-indigo-600 dark:text-indigo-300'
+              }`}
+            >
+              <i
+                className={`fas ${
+                  gameState.source.type === 'flags' ? 'fa-flag' : 'fa-layer-group'
+                } text-[10px]`}
+              />
+              <span>{gameState.source.label}</span>
+            </span>
+          </div>
+        )}
+
       <div className="grid grid-cols-3 items-center mb-6 text-slate-500 dark:text-slate-400 text-sm font-extrabold uppercase tracking-wider">
         <div
           key={`streak-${streak}`}
@@ -511,6 +571,27 @@ export const GameView: React.FC<GameViewProps> = ({
         >
           <i className="fas fa-lightbulb mr-1.5"></i> Hint
         </button>
+        {onToggleFlag && currentWord && (
+          <button
+            type="button"
+            aria-pressed={isFlagged}
+            onClick={() => {
+              onToggleFlag(currentWord);
+              focusInputIfIdle();
+            }}
+            className={`px-4 py-2.5 rounded-xl text-sm font-extrabold border-2 border-b-4 transition-all active:translate-y-0.5 active:border-b-2 ${
+              isFlagged
+                ? 'bg-amber-500/20 border-amber-400 border-b-amber-600 text-amber-600 dark:text-amber-300 shadow-sm shadow-amber-500/15'
+                : 'bg-slate-100 dark:bg-slate-800 hover:bg-amber-50 dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 border-b-slate-300 dark:border-b-slate-950 text-slate-600 dark:text-slate-300 hover:text-amber-500'
+            }`}
+            title={isFlagged ? 'Remove flag from this word' : 'Flag word for later study'}
+          >
+            <i
+              className={`fas fa-flag mr-1.5 ${isFlagged ? 'text-amber-500 animate-pop' : ''}`}
+            ></i>
+            {isFlagged ? 'Flagged' : 'Flag'}
+          </button>
+        )}
       </div>
 
       {showInfo && (
@@ -632,22 +713,33 @@ export const GameView: React.FC<GameViewProps> = ({
                 />
               </div>
             )}
-            <div
-              className={`inline-block px-4 py-1 rounded-full text-sm font-black uppercase tracking-widest mb-2 border ${
-                feedback === 'correct'
-                  ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-500 dark:text-emerald-300'
+            <div className="flex items-center justify-center gap-2 flex-wrap mb-2">
+              <div
+                className={`inline-block px-4 py-1 rounded-full text-sm font-black uppercase tracking-widest border ${
+                  feedback === 'correct'
+                    ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-500 dark:text-emerald-300'
+                    : feedback === 'assisted'
+                      ? 'bg-amber-500/15 border-amber-400/50 text-amber-600 dark:text-amber-300'
+                      : 'bg-rose-500/15 border-rose-400/50 text-rose-500 dark:text-rose-300'
+                }`}
+              >
+                {feedback === 'correct'
+                  ? 'Perfect! 🎉'
                   : feedback === 'assisted'
-                    ? 'bg-amber-500/15 border-amber-400/50 text-amber-600 dark:text-amber-300'
-                    : 'bg-rose-500/15 border-rose-400/50 text-rose-500 dark:text-rose-300'
-              }`}
-            >
-              {feedback === 'correct'
-                ? 'Perfect! 🎉'
-                : feedback === 'assisted'
-                  ? 'Assisted 💡 — repeat without hint'
-                  : feedback === 'timeout'
-                    ? 'Time Up ⏰'
-                    : 'Mistake ❌'}
+                    ? 'Assisted 💡 — repeat without hint'
+                    : feedback === 'timeout'
+                      ? 'Time Up ⏰'
+                      : 'Mistake ❌'}
+              </div>
+              {gameState.history.length > 0 &&
+                gameState.history[gameState.history.length - 1]?.responseTimeMs !== undefined && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-extrabold bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400">
+                    <i className="fas fa-stopwatch text-[10px]" />
+                    {formatDurationMs(
+                      gameState.history[gameState.history.length - 1].responseTimeMs
+                    )}
+                  </span>
+                )}
             </div>
             {renderDiff()}
           </div>

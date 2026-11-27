@@ -1,4 +1,11 @@
-import type { AppConfig, GameState, FeedbackStatus, WordHistory } from '../types';
+import type {
+  AppConfig,
+  GameState,
+  FeedbackStatus,
+  PlaylistProgressSnapshot,
+  SessionSource,
+  WordHistory,
+} from '../types';
 
 export const initialGame: GameState = {
   view: 'setup',
@@ -15,6 +22,9 @@ export const initialGame: GameState = {
   hintUsed: false,
   turn: 0,
 };
+
+export const createSessionId = () =>
+  `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
 export const normalizeAnswer = (word: string) =>
   word
@@ -80,10 +90,17 @@ export const canResume = (s: GameState) =>
   s.view !== 'summary' && !!(s.currentWord || s.bag.length);
 
 export type GameAction =
-  | { type: 'start'; words: string[]; lucky: boolean }
+  | { type: 'start'; words: string[]; lucky: boolean; source?: SessionSource; sessionId?: string }
   | { type: 'restore'; state: GameState }
   | { type: 'resume' | 'exit' | 'finish' | 'hint' }
-  | { type: 'answer'; answer: string; timeout: boolean; timestamp: number; turn: number }
+  | {
+      type: 'answer';
+      answer: string;
+      timeout: boolean;
+      timestamp: number;
+      turn: number;
+      responseTimeMs?: number;
+    }
   | { type: 'next'; loop: boolean; turn: number }
   | { type: 'definition'; word: string; definition: string };
 
@@ -93,6 +110,9 @@ export function gameReducer(s: GameState, action: GameAction): GameState {
       return action.state;
     case 'start': {
       if (!action.words.length) return s;
+      const source: SessionSource =
+        action.source ??
+        (action.lucky ? { type: 'lucky', label: "I'm Feeling Lucky" } : { type: 'quick' });
       return {
         ...initialGame,
         customDefs: s.customDefs,
@@ -101,6 +121,8 @@ export function gameReducer(s: GameState, action: GameAction): GameState {
         currentWord: action.words[0],
         bag: action.words.slice(1),
         isLuckySession: action.lucky,
+        source,
+        sessionId: action.sessionId || createSessionId(),
         turn: s.turn + 1,
       };
     }
@@ -142,6 +164,12 @@ export function gameReducer(s: GameState, action: GameAction): GameState {
         bag.splice(Math.min(bag.length, 3), 0, s.currentWord);
       }
       const streak = status === 'correct' ? s.streak + 1 : 0;
+      const responseTimeMs =
+        typeof action.responseTimeMs === 'number' &&
+        Number.isFinite(action.responseTimeMs) &&
+        action.responseTimeMs >= 0
+          ? Math.round(action.responseTimeMs)
+          : undefined;
       return {
         ...s,
         bag,
@@ -151,7 +179,13 @@ export function gameReducer(s: GameState, action: GameAction): GameState {
         answer: action.answer,
         history: [
           ...s.history,
-          { word: s.currentWord, correct, status, timestamp: action.timestamp },
+          {
+            word: s.currentWord,
+            correct,
+            status,
+            timestamp: action.timestamp,
+            ...(responseTimeMs !== undefined ? { responseTimeMs } : {}),
+          },
         ],
       };
     }
@@ -179,12 +213,71 @@ export function gameReducer(s: GameState, action: GameAction): GameState {
   }
 }
 
+const VALID_STATUSES: FeedbackStatus[] = ['idle', 'correct', 'assisted', 'incorrect', 'timeout'];
+
+export const validWordsArray = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.every(w => typeof w === 'string' && !!w.trim());
+
+export function sanitizeWordHistory(value: unknown): WordHistory[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      h =>
+        h &&
+        typeof h === 'object' &&
+        typeof (h as WordHistory).word === 'string' &&
+        !!(h as WordHistory).word.trim() &&
+        typeof (h as WordHistory).correct === 'boolean' &&
+        Number.isFinite((h as WordHistory).timestamp)
+    )
+    .map(raw => {
+      const h = raw as WordHistory;
+      const entry: WordHistory = {
+        word: h.word,
+        correct: h.correct,
+        timestamp: h.timestamp,
+      };
+      if (h.status && VALID_STATUSES.includes(h.status)) {
+        entry.status = h.status;
+      }
+      if (
+        typeof h.responseTimeMs === 'number' &&
+        Number.isFinite(h.responseTimeMs) &&
+        h.responseTimeMs >= 0
+      ) {
+        entry.responseTimeMs = Math.round(h.responseTimeMs);
+      }
+      return entry;
+    });
+}
+
+export function sanitizeSessionSource(value: unknown): SessionSource | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const s = value as Record<string, unknown>;
+  if (s.type === 'quick') {
+    return typeof s.label === 'string' ? { type: 'quick', label: s.label } : { type: 'quick' };
+  }
+  if (s.type === 'playlist' && typeof s.playlistId === 'string' && typeof s.label === 'string') {
+    return { type: 'playlist', playlistId: s.playlistId, label: s.label };
+  }
+  if (
+    (s.type === 'flags' || s.type === 'mistakes' || s.type === 'lucky') &&
+    typeof s.label === 'string'
+  ) {
+    return { type: s.type, label: s.label };
+  }
+  return undefined;
+}
+
 export function restoreGame(value: unknown): GameState {
   if (!value || typeof value !== 'object') return initialGame;
   const p = value as Partial<GameState>;
-  const validWords = (v: unknown): v is string[] =>
-    Array.isArray(v) && v.every(w => typeof w === 'string' && !!w.trim());
-  if (!validWords(p.allWords) || !p.allWords.length || !validWords(p.bag) || p.view === 'summary') {
+  if (
+    !validWordsArray(p.allWords) ||
+    !p.allWords.length ||
+    !validWordsArray(p.bag) ||
+    p.view === 'summary'
+  ) {
     return initialGame;
   }
   const bag = [...p.bag];
@@ -193,8 +286,8 @@ export function restoreGame(value: unknown): GameState {
       ? p.currentWord.trim()
       : bag.shift() || '';
   if (!currentWord && !bag.length) return initialGame;
-  const statuses: FeedbackStatus[] = ['idle', 'correct', 'assisted', 'incorrect', 'timeout'];
-  const feedback = p.feedback && statuses.includes(p.feedback) ? p.feedback : 'idle';
+  const feedback = p.feedback && VALID_STATUSES.includes(p.feedback) ? p.feedback : 'idle';
+  const source = sanitizeSessionSource(p.source);
   return {
     ...initialGame,
     allWords: p.allWords,
@@ -203,25 +296,138 @@ export function restoreGame(value: unknown): GameState {
     feedback,
     answer: typeof p.answer === 'string' ? p.answer : '',
     hintUsed: p.hintUsed === true,
-    history: Array.isArray(p.history)
-      ? p.history
-          .filter(
-            h =>
-              h &&
-              typeof h.word === 'string' &&
-              !!h.word.trim() &&
-              typeof h.correct === 'boolean' &&
-              Number.isFinite(h.timestamp)
-          )
-          .map(h => ({
-            word: h.word,
-            correct: h.correct,
-            timestamp: h.timestamp,
-            ...(h.status && statuses.includes(h.status) ? { status: h.status } : {}),
-          }))
-      : [],
+    history: sanitizeWordHistory(p.history),
     streak: Number.isFinite(p.streak) && p.streak! >= 0 ? p.streak! : 0,
     maxStreak: Number.isFinite(p.maxStreak) && p.maxStreak! >= 0 ? p.maxStreak! : 0,
     turn: Number.isFinite(p.turn) && p.turn! >= 0 ? p.turn! : 0,
+    ...(source ? { source } : {}),
+    ...(typeof p.sessionId === 'string' && p.sessionId.trim() ? { sessionId: p.sessionId } : {}),
   };
+}
+
+export function extractProgressSnapshot(
+  state: GameState,
+  updatedAt = Date.now()
+): PlaylistProgressSnapshot | null {
+  if (!canResume(state) || !state.allWords.length) return null;
+  return {
+    allWords: [...state.allWords],
+    bag: [...state.bag],
+    currentWord: state.currentWord,
+    history: [...state.history],
+    streak: state.streak,
+    maxStreak: state.maxStreak,
+    feedback: state.feedback,
+    answer: state.answer,
+    hintUsed: state.hintUsed,
+    turn: state.turn,
+    sessionId: state.sessionId,
+    updatedAt,
+  };
+}
+
+export function restoreProgressSnapshot(value: unknown): PlaylistProgressSnapshot | null {
+  if (!value || typeof value !== 'object') return null;
+  const restored = restoreGame({ ...(value as Record<string, unknown>), view: 'setup' });
+  if (!canResume(restored)) return null;
+  const raw = value as Partial<PlaylistProgressSnapshot>;
+  return {
+    allWords: restored.allWords,
+    bag: restored.bag,
+    currentWord: restored.currentWord,
+    history: restored.history,
+    streak: restored.streak,
+    maxStreak: restored.maxStreak,
+    feedback: restored.feedback,
+    answer: restored.answer,
+    hintUsed: restored.hintUsed,
+    turn: restored.turn,
+    sessionId: restored.sessionId,
+    updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt! : Date.now(),
+  };
+}
+
+export function stateFromProgressSnapshot(
+  snapshot: PlaylistProgressSnapshot,
+  customDefs: Record<string, string>,
+  source: SessionSource
+): GameState {
+  return {
+    ...initialGame,
+    customDefs,
+    view: 'game',
+    allWords: [...snapshot.allWords],
+    bag: [...snapshot.bag],
+    currentWord: snapshot.currentWord,
+    history: [...snapshot.history],
+    streak: snapshot.streak,
+    maxStreak: snapshot.maxStreak,
+    feedback: snapshot.feedback,
+    answer: snapshot.answer,
+    hintUsed: snapshot.hintUsed,
+    turn: snapshot.turn,
+    source,
+    sessionId: snapshot.sessionId || createSessionId(),
+    isLuckySession: false,
+  };
+}
+
+export function reconcileProgressWithWords(
+  snapshot: PlaylistProgressSnapshot | null | undefined,
+  updatedWords: string[],
+  now = Date.now()
+): PlaylistProgressSnapshot | null {
+  if (!snapshot || !updatedWords.length) return null;
+  const updatedByNorm = new Map<string, string>();
+  for (const w of updatedWords) {
+    updatedByNorm.set(normalizeAnswer(w), w);
+  }
+
+  const prevAllNorms = new Set(snapshot.allWords.map(normalizeAnswer));
+  const newWords = updatedWords.filter(w => !prevAllNorms.has(normalizeAnswer(w)));
+
+  const filteredBag = snapshot.bag
+    .map(w => updatedByNorm.get(normalizeAnswer(w)))
+    .filter((w): w is string => !!w);
+
+  let currentWord = updatedByNorm.get(normalizeAnswer(snapshot.currentWord)) || '';
+  let feedback = snapshot.feedback;
+  let answer = snapshot.answer;
+  let hintUsed = snapshot.hintUsed;
+  const bag = [...filteredBag, ...newWords];
+
+  if (!currentWord) {
+    currentWord = bag.shift() || '';
+    feedback = 'idle';
+    answer = '';
+    hintUsed = false;
+  }
+
+  if (!currentWord && !bag.length) return null;
+
+  return {
+    ...snapshot,
+    allWords: [...updatedWords],
+    bag,
+    currentWord,
+    feedback,
+    answer,
+    hintUsed,
+    updatedAt: now,
+  };
+}
+
+export function getProgressCounts(snapshot: PlaylistProgressSnapshot | null | undefined): {
+  completed: number;
+  total: number;
+  percent: number;
+} {
+  if (!snapshot || !snapshot.allWords.length) {
+    return { completed: 0, total: 0, percent: 0 };
+  }
+  const total = snapshot.allWords.length;
+  const remaining = snapshot.bag.length + (snapshot.currentWord && snapshot.feedback === 'idle' ? 1 : 0);
+  const completed = Math.max(0, Math.min(total, total - remaining));
+  const percent = Math.round((completed / total) * 100);
+  return { completed, total, percent };
 }

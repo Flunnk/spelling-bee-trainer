@@ -1,17 +1,36 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { AppConfig, StoredSession } from '../types';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import {
+  AppConfig,
+  PlaylistColor,
+  SessionSource,
+  StoredSession,
+  StudyPlaylist,
+} from '../types';
 import { AudioService } from '../services/audioService';
-import { parseWords, orderWords } from '../core/game';
+import { parseWords, orderWords, normalizeAnswer, getProgressCounts } from '../core/game';
 import { EASY_WORDS, HARD_WORDS } from '../services/wordList';
+import { PLAYLIST_COLORS } from './PlaylistsView';
 
 interface SetupViewProps {
   config: AppConfig;
   setConfig: (c: AppConfig) => void;
-  onStart: (words: string[], skipHistory?: boolean) => void;
+  onStart: (words: string[], skipHistory?: boolean, source?: SessionSource) => void;
   onResume: () => void;
   hasSavedState: boolean;
   recentSessions: StoredSession[];
   lastMistakes: string[];
+  pausedPlaylists?: StudyPlaylist[];
+  flaggedCount?: number;
+  flaggedSet?: Set<string>;
+  onToggleFlag?: (word: string) => void;
+  onSavePlaylist?: (input: {
+    name: string;
+    color: PlaylistColor;
+    words: string[];
+  }) => StudyPlaylist;
+  onResumePlaylist?: (id: string) => void;
+  onStartFlags?: () => void;
+  onOpenPlaylistsTab?: () => void;
 }
 
 const VOICE_OPTIONS = [
@@ -237,6 +256,14 @@ export const SetupView: React.FC<SetupViewProps> = ({
   hasSavedState,
   recentSessions,
   lastMistakes,
+  pausedPlaylists = [],
+  flaggedCount = 0,
+  flaggedSet,
+  onToggleFlag,
+  onSavePlaylist,
+  onResumePlaylist,
+  onStartFlags,
+  onOpenPlaylistsTab,
 }) => {
   const [rawWords, setRawWords] = useState('');
   const [isTyping, setIsTyping] = useState(false);
@@ -244,6 +271,11 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const [timerInput, setTimerInput] = useState(String(config.timerDuration || 30));
   const [renderTimerControls, setRenderTimerControls] = useState(config.timerEnabled);
   const [closingTimerControls, setClosingTimerControls] = useState(false);
+  const [showSavePlaylist, setShowSavePlaylist] = useState(false);
+  const [savePlName, setSavePlName] = useState('');
+  const [savePlColor, setSavePlColor] = useState<PlaylistColor>('indigo');
+  const [savedPlNotice, setSavedPlNotice] = useState<string | null>(null);
+  const [showWordPreview, setShowWordPreview] = useState(false);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const timerCloseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasApiKey = !!config.elevenLabsKey.trim();
@@ -343,6 +375,45 @@ export const SetupView: React.FC<SetupViewProps> = ({
     .map(w => w.trim())
     .filter(Boolean).length;
 
+  const previewWords = useMemo(() => {
+    try {
+      return parseWords(rawWords);
+    } catch {
+      return [];
+    }
+  }, [rawWords]);
+
+  const handleSaveAsPlaylist = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSavePlaylist) return;
+    let cleanedWords: string[];
+    try {
+      cleanedWords = parseWords(rawWords);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid word list.');
+      return;
+    }
+    if (!cleanedWords.length) {
+      setError('Please enter at least one valid word before saving.');
+      return;
+    }
+    const name = savePlName.trim();
+    if (!name) {
+      setError('Please enter a name for your playlist.');
+      return;
+    }
+    const created = onSavePlaylist({ name, color: savePlColor, words: cleanedWords });
+    setSavePlName('');
+    setShowSavePlaylist(false);
+    setSavedPlNotice(`Saved "${created.name}" (${created.words.length} words)`);
+  };
+
+  const hasQuickActions =
+    hasSavedState ||
+    lastMistakes.length > 0 ||
+    pausedPlaylists.length > 0 ||
+    flaggedCount > 0;
+
   return (
     <div className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl p-6 sm:p-8 rounded-[2rem] shadow-[0_20px_50px_rgba(15,23,42,0.12)] dark:shadow-[0_20px_60px_rgba(0,0,0,0.5)] border-2 border-slate-200/80 dark:border-slate-800 border-b-8 border-b-slate-300/90 dark:border-b-slate-950 animate-slide-up transition-colors duration-300">
       <div className="text-center mb-7">
@@ -357,8 +428,8 @@ export const SetupView: React.FC<SetupViewProps> = ({
         </p>
       </div>
 
-      {(hasSavedState || lastMistakes.length > 0) && (
-        <div className="mb-6 grid grid-cols-1 gap-3 animate-fade-in">
+      {hasQuickActions && (
+        <div className="mb-6 grid grid-cols-1 gap-2.5 animate-fade-in">
           {hasSavedState && (
             <button
               onClick={onResume}
@@ -368,14 +439,55 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <span>Resume Previous Session</span>
             </button>
           )}
-          {lastMistakes.length > 0 && (
-            <button
-              onClick={() => loadSession(lastMistakes)}
-              className="w-full py-3.5 px-4 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 rounded-2xl font-extrabold border-b-4 border-orange-700 shadow-lg shadow-amber-900/20 transition-all active:translate-y-0.5 active:border-b-2 flex items-center justify-center gap-2.5 group"
+          {pausedPlaylists.slice(0, 2).map(pl => {
+            const prog = getProgressCounts(pl.savedProgress);
+            return (
+              <button
+                key={pl.id}
+                type="button"
+                onClick={() => onResumePlaylist?.(pl.id)}
+                className="w-full py-3 px-4 bg-gradient-to-r from-indigo-500/15 to-violet-500/15 hover:from-indigo-500/25 hover:to-violet-500/25 text-indigo-700 dark:text-indigo-200 rounded-2xl font-extrabold border-2 border-indigo-400/50 border-b-4 border-b-indigo-500/60 transition-all active:translate-y-0.5 flex items-center justify-between gap-2 group"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <i className="fas fa-layer-group text-indigo-500 shrink-0" />
+                  <span className="truncate">Resume “{pl.name}”</span>
+                </span>
+                <span className="text-xs font-black px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 shrink-0">
+                  {prog.completed}/{prog.total}
+                </span>
+              </button>
+            );
+          })}
+          {(lastMistakes.length > 0 || (flaggedCount > 0 && onStartFlags)) && (
+            <div
+              className={`grid gap-2.5 ${
+                lastMistakes.length > 0 && flaggedCount > 0 && onStartFlags
+                  ? 'grid-cols-1 sm:grid-cols-2'
+                  : 'grid-cols-1'
+              }`}
             >
-              <i className="fas fa-fire-flame-curved group-hover:scale-125 transition-transform"></i>
-              <span>Practice Mistakes ({lastMistakes.length})</span>
-            </button>
+              {lastMistakes.length > 0 && (
+                <button
+                  onClick={() =>
+                    loadSession(lastMistakes)
+                  }
+                  className="w-full py-3 px-4 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 rounded-2xl font-extrabold text-sm border-b-4 border-orange-700 shadow-lg shadow-amber-900/20 transition-all active:translate-y-0.5 active:border-b-2 flex items-center justify-center gap-2 group"
+                >
+                  <i className="fas fa-fire-flame-curved group-hover:scale-125 transition-transform"></i>
+                  <span>Practice Mistakes ({lastMistakes.length})</span>
+                </button>
+              )}
+              {flaggedCount > 0 && onStartFlags && (
+                <button
+                  type="button"
+                  onClick={onStartFlags}
+                  className="w-full py-3 px-4 bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 rounded-2xl font-extrabold text-sm border-2 border-amber-400/60 border-b-4 border-b-amber-500/70 transition-all active:translate-y-0.5 flex items-center justify-center gap-2"
+                >
+                  <i className="fas fa-flag text-amber-500" />
+                  <span>Study Flagged ({flaggedCount})</span>
+                </button>
+              )}
+            </div>
           )}
           <div className="flex items-center my-2 text-slate-400 dark:text-slate-500 text-xs font-black tracking-widest">
             <div className="flex-grow h-0.5 bg-slate-200 dark:bg-slate-800 rounded-full"></div>
@@ -399,7 +511,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
         </button>
 
         <div>
-          <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
             <label
               htmlFor="words"
               className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300"
@@ -407,14 +519,46 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <i className="fas fa-list-check text-indigo-500"></i>
               <span>Word List</span>
             </label>
-            {enteredWordCount > 0 && (
-              <span
-                key={enteredWordCount}
-                className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/30 animate-pop"
-              >
-                {enteredWordCount} {enteredWordCount === 1 ? 'word' : 'words'} ready ✨
-              </span>
-            )}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {enteredWordCount > 0 && (
+                <span
+                  key={enteredWordCount}
+                  className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/30 animate-pop"
+                >
+                  {enteredWordCount} {enteredWordCount === 1 ? 'word' : 'words'} ready ✨
+                </span>
+              )}
+              {previewWords.length > 0 && onToggleFlag && (
+                <button
+                  type="button"
+                  onClick={() => setShowWordPreview(v => !v)}
+                  className={`text-[11px] font-extrabold px-2.5 py-1 rounded-full border transition-colors ${
+                    showWordPreview
+                      ? 'bg-amber-500/20 border-amber-400 text-amber-600 dark:text-amber-300'
+                      : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-amber-400 hover:text-amber-500'
+                  }`}
+                >
+                  <i className="fas fa-flag mr-1 text-[10px]" />
+                  {showWordPreview ? 'Hide Flags' : 'Flag Words'}
+                </button>
+              )}
+              {previewWords.length > 0 && onSavePlaylist && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSavePlaylist(v => !v);
+                    setSavedPlNotice(null);
+                  }}
+                  className={`text-[11px] font-extrabold px-2.5 py-1 rounded-full border transition-colors ${
+                    showSavePlaylist
+                      ? 'bg-indigo-500/20 border-indigo-400 text-indigo-600 dark:text-indigo-300'
+                      : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-indigo-400 hover:text-indigo-500'
+                  }`}
+                >
+                  <i className="fas fa-bookmark mr-1 text-[10px]" /> Save Playlist
+                </button>
+              )}
+            </div>
           </div>
           <textarea
             id="words"
@@ -431,6 +575,102 @@ export const SetupView: React.FC<SetupViewProps> = ({
             <p className="mt-2 text-sm text-red-500 font-bold animate-shake flex items-center gap-1.5">
               <i className="fas fa-exclamation-circle"></i> <span>{error}</span>
             </p>
+          )}
+
+          {savedPlNotice && (
+            <div className="mt-2.5 p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-xs font-extrabold text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2 animate-pop">
+              <span>
+                <i className="fas fa-check-circle mr-1.5" />
+                {savedPlNotice}
+              </span>
+              {onOpenPlaylistsTab && (
+                <button
+                  type="button"
+                  onClick={onOpenPlaylistsTab}
+                  className="underline hover:text-emerald-500"
+                >
+                  Open Playlists
+                </button>
+              )}
+            </div>
+          )}
+
+          {showSavePlaylist && onSavePlaylist && (
+            <form
+              onSubmit={handleSaveAsPlaylist}
+              className="mt-2.5 p-3.5 rounded-2xl bg-indigo-500/10 border border-indigo-400/40 space-y-2.5 animate-pop"
+            >
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  maxLength={60}
+                  value={savePlName}
+                  onChange={e => {
+                    setSavePlName(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  placeholder="Playlist name (e.g. Week 4 Spelling)..."
+                  className="flex-1 min-w-[160px] rounded-xl px-3 py-2 bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 text-xs font-bold text-slate-900 dark:text-white outline-none"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold"
+                >
+                  Save
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Color
+                </span>
+                {PLAYLIST_COLORS.map(c => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    aria-label={`Playlist color ${c.label}`}
+                    onClick={() => setSavePlColor(c.id)}
+                    className={`w-5 h-5 rounded-full ${c.swatch} transition-transform ${
+                      savePlColor === c.id
+                        ? 'scale-125 ring-2 ring-offset-2 ring-indigo-500 dark:ring-offset-slate-900'
+                        : 'opacity-70 hover:opacity-100'
+                    }`}
+                  />
+                ))}
+              </div>
+            </form>
+          )}
+
+          {showWordPreview && previewWords.length > 0 && onToggleFlag && (
+            <div className="mt-2.5 p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 animate-pop">
+              <p className="text-[11px] font-extrabold text-slate-400 uppercase tracking-wider mb-2">
+                Click any word to Flag / Unflag it
+              </p>
+              <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
+                {previewWords.map(w => {
+                  const isFlagged = flaggedSet?.has(normalizeAnswer(w)) ?? false;
+                  return (
+                    <button
+                      key={w}
+                      type="button"
+                      aria-pressed={isFlagged}
+                      onClick={() => onToggleFlag(w)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-extrabold border transition-all ${
+                        isFlagged
+                          ? 'bg-amber-500/20 border-amber-400 text-amber-700 dark:text-amber-300'
+                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-amber-400'
+                      }`}
+                    >
+                      <i
+                        className={`fas fa-flag text-[10px] ${
+                          isFlagged ? 'text-amber-500' : 'text-slate-300 dark:text-slate-600'
+                        }`}
+                      />
+                      <span>{w}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           )}
         </div>
 
